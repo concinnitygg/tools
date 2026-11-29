@@ -1,4 +1,4 @@
-"""Engine test tools: capture, bench, snapshot, ab, diff. `--help` lists them."""
+"""Engine test tools: capture, bench, reload, snapshot, ab, diff. `--help` lists them."""
 
 import sys
 

@@ -22,13 +22,7 @@ def add_parser(sub):
     common.add_launch(parser)
     common.add_binary(parser)
     parser.add_argument("--at", type=float, default=DEFAULT_AT, help="seconds into the run to capture")
-    parser.add_argument(
-        "--no-validation",
-        dest="validation",
-        action="store_false",
-        default=None,
-        help="turn the graphics validation layer off (default: the build's default)",
-    )
+    common.add_validation(parser)
     parser.set_defaults(run=run)
 
 

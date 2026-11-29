@@ -1,3 +1,3 @@
-from . import ab, bench, capture, diff, snapshot
+from . import ab, bench, capture, diff, reload, snapshot
 
-ALL = (capture, bench, snapshot, ab, diff)
+ALL = (capture, bench, reload, snapshot, ab, diff)

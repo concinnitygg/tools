@@ -6,10 +6,11 @@ from . import common, verdict
 from .commands import ALL
 
 DESCRIPTION = """\
-Test tools for the engine, run on this machine. Every file runs through its
-benchmark (`cn bench`), which ends by itself; one client runs at a time, under
-a hard timeout, and is verified dead afterwards. Launch flags for `cn` follow
-a `--`, e.g. `capture showcase.jsonl -- --hide-pass ssao`.
+Test tools for the engine, run on this machine. Files run through their
+benchmark (`cn bench`), which ends by itself, except under `reload`, which
+runs them under `cn run` and stops them itself; one client runs at a time,
+under a hard timeout, and is verified dead afterwards. Launch flags for `cn`
+follow a `--`, e.g. `capture showcase.jsonl -- --hide-pass ssao`.
 """
 
 

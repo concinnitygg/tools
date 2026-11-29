@@ -34,6 +34,16 @@ def add_launch(parser):
     )
 
 
+def add_validation(parser):
+    parser.add_argument(
+        "--no-validation",
+        dest="validation",
+        action="store_false",
+        default=None,
+        help="turn the graphics validation layer off (default: the build's default)",
+    )
+
+
 def add_binary(parser):
     parser.add_argument(
         "--bin",

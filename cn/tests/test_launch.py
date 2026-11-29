@@ -29,15 +29,41 @@ class ArgvTests(unittest.TestCase):
             )
         )
         self.assertEqual(
-            args[6:],
+            args[5:],
             [
                 "--stop-at", "4.5",
                 "--screenshot-at", "4:a.png",
                 "--screenshot-at", "6.25:b.png",
+                "--no-hud",
                 "--graphics-api", "vulkan",
                 "--graphics-quality", "ultra",
                 "--no-graphics-validation",
                 "--hide-pass", "ssao",
+            ],
+        )
+
+    def test_a_run_takes_the_shared_flags_and_the_debug_port_but_no_benchmark_options(self):
+        args = launch.argv(
+            _launch(
+                "/o",
+                command=launch.RUN,
+                debug_port=8777,
+                stop_at=4.5,
+                shots=[(4.0, "a.png")],
+                graphics_api="directx",
+                validation=True,
+                flags=["--rt-reflections"],
+            )
+        )
+        self.assertEqual(
+            args,
+            [
+                "run", "-f", "/w/showcase.jsonl",
+                "--no-hud",
+                "--graphics-api", "directx",
+                "--graphics-validation",
+                "--debug-port", "8777",
+                "--rt-reflections",
             ],
         )
 
@@ -47,6 +73,17 @@ class ArgvTests(unittest.TestCase):
 
     def test_validation_on_is_the_positive_switch(self):
         self.assertIn("--graphics-validation", launch.argv(_launch("/o", validation=True)))
+
+
+class PortTests(unittest.TestCase):
+    def test_a_port_in_use_is_a_precondition(self):
+        import socket
+
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))
+            held.listen()
+            with self.assertRaises(verdict.Precondition):
+                launch.require_free_port(held.getsockname()[1])
 
 
 class PrepareCwdTests(unittest.TestCase):
