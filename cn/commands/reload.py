@@ -1,12 +1,12 @@
 """reload: edit a shader while each world runs and check the live reload.
 
-Each world runs under `cn run` with the debug server on, the only launch that
-reloads shaders, until the tool shuts it down. Once the server answers and the
-frame settles, the tool takes two screenshots to measure how much the scene
-moves on its own, replaces `--find` with `--replace` in `--shader` (a file
-under the engine's HLSL sources), reloads and screenshots again; then it
-restores the file, reloads once more and takes a last screenshot. Each reload
-is waited for in the log, then the frame settles before its screenshot.
+Each world is opened as a session of `cn serve`, which draws only the frames the
+tool asks for. Once the frame settles, the tool takes two screenshots to measure
+how much the scene moves on its own, replaces `--find` with `--replace` in
+`--shader` (a file under the engine's HLSL sources), reloads and screenshots
+again; then it restores the file, reloads once more and takes a last screenshot.
+Each reload is waited for in the log, then the frame settles before its
+screenshot.
 
 The original file is kept beside the outputs until it is restored, so a run
 killed mid-edit leaves a copy to restore from; the next run refuses to start
@@ -14,7 +14,7 @@ while the file differs from it.
 
 The run fails on an edit the frame does not show above the scene's own motion,
 a restored frame that does not come back within it, a rebuild that failed or
-did not run, a client that does not exit when asked, or a panic, an engine
+did not run, a server that does not exit when asked, or a panic, an engine
 assertion or a validation message in the log.
 
 The engine reads shader sources from the tree it was built in, so `--bin` must
@@ -42,15 +42,22 @@ HLSL = Path("crates") / "concinnity-engine" / "src" / "render" / "shader" / "hls
 
 DEFAULT_PORT = 8777
 
-# Seconds the frame settles before a screenshot: past the warm-up the first
+# Frames the scene settles for before a screenshot: past the warm-up the first
 # time, and after a rebuild long enough for temporal history to clear.
-DEFAULT_SETTLE = 4.0
+DEFAULT_SETTLE = 240
+
+# How long one call may take.
+CALL_TIMEOUT = 120.0
 
 # How long a rebuild may take to show in the log once asked for.
 REBUILD_TIMEOUT = 120.0
 
-# How long the client has to exit once told to shut down.
+# How long the server has to exit once its stdin closes.
 SHUTDOWN_TIMEOUT = 30.0
+
+# Makes the tool the client on the server's stdin, whose closing ends the server.
+# A notification, so nothing is answered into the log.
+HELLO = b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
 
 # The log lines the engine writes when a reload finishes.
 REBUILT = "hot-reload: shader pipelines rebuilt"
@@ -73,8 +80,8 @@ def add_parser(sub):
     parser.add_argument("--shader", required=True, help=f"the file under {HLSL.as_posix()} to edit, e.g. glass.hlsl")
     parser.add_argument("--find", required=True, help="text the edit replaces; must occur once")
     parser.add_argument("--replace", required=True, help="what replaces it")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="debug server port (default %(default)s)")
-    parser.add_argument("--settle", type=float, default=DEFAULT_SETTLE, help="seconds before each screenshot")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="the port to serve on (default %(default)s)")
+    parser.add_argument("--settle", type=int, default=DEFAULT_SETTLE, help="frames before each screenshot")
     parser.set_defaults(run=run)
 
 
@@ -123,14 +130,17 @@ class Edit:
         return None
 
 
-class Debug:
-    """The running client's debug server: one tool call at a time."""
+class Api:
+    """A running `cn serve`: one tool call at a time."""
 
     def __init__(self, port, urlopen=urllib.request.urlopen):
         self.url = f"http://127.0.0.1:{port}/mcp"
         self.urlopen = urlopen
 
-    def call(self, name, arguments=None):
+    def step(self, frames):
+        self.call("session-step", {"frames": frames})
+
+    def call(self, name, arguments=None, timeout=CALL_TIMEOUT):
         body = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -144,7 +154,7 @@ class Debug:
             data=body,
             headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
         )
-        with self.urlopen(request, timeout=120) as response:
+        with self.urlopen(request, timeout=timeout) as response:
             reply = json.loads(response.read().decode())
         if "error" in reply:
             error = reply["error"]
@@ -160,13 +170,13 @@ class Debug:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if child.poll() is not None:
-                raise verdict.ToolError(f"client exited with {child.returncode} before its debug server answered")
+                raise verdict.ToolError(f"the server exited with {child.returncode} before it answered")
             try:
-                self.call("ping")
+                self.call("session-status")
                 return
             except (urllib.error.URLError, OSError):
                 time.sleep(1.0)
-        raise verdict.Stall(f"debug server did not answer within {timeout:.0f}s")
+        raise verdict.Stall(f"the server did not answer within {timeout:.0f}s")
 
 
 def rebuilds(log):
@@ -174,35 +184,35 @@ def rebuilds(log):
     return log.count(REBUILT), log.count(FAILED)
 
 
-def reload_shaders(debug, read_log, settle):
-    """Reload and wait for the log to show it, then let the frame settle."""
+def reload_shaders(api, read_log, settle):
+    """Reload and draw until the log shows it, then let the frame settle."""
     before = sum(rebuilds(read_log()))
-    debug.call("reload-shaders")
+    api.call("reload-shaders")
     deadline = time.monotonic() + REBUILD_TIMEOUT
     while sum(rebuilds(read_log())) == before:
         if time.monotonic() > deadline:
             raise verdict.ToolError(f"no rebuild in the log within {REBUILD_TIMEOUT:.0f}s of reload-shaders")
-        time.sleep(0.25)
-    time.sleep(settle)
+        api.step(1)
+    api.step(settle)
 
 
-def session(debug, edit, shots, read_log, settle):
+def session(api, edit, shots, read_log, settle):
     """Two shots of the settled frame, one with the edit reloaded, and one
     after it is restored and reloaded. Restores the file on every path."""
-    time.sleep(settle)
-    debug.call("screenshot", {"path": str(shots[0])})
-    time.sleep(settle)
-    debug.call("screenshot", {"path": str(shots[1])})
+    api.step(settle)
+    api.call("screenshot", {"path": str(shots[0])})
+    api.step(settle)
+    api.call("screenshot", {"path": str(shots[1])})
     try:
         edit.apply()
-        reload_shaders(debug, read_log, settle)
-        debug.call("screenshot", {"path": str(shots[2])})
+        reload_shaders(api, read_log, settle)
+        api.call("screenshot", {"path": str(shots[2])})
     finally:
         problem = edit.restore()
     if problem is not None:
         raise verdict.ToolError(problem[1])
-    reload_shaders(debug, read_log, settle)
-    debug.call("screenshot", {"path": str(shots[3])})
+    reload_shaders(api, read_log, settle)
+    api.call("screenshot", {"path": str(shots[3])})
 
 
 def judge(noise, edited, restored, apart):
@@ -231,16 +241,25 @@ def log_problems(log):
     return found
 
 
-def shutdown(debug, child):
-    """Ask the client to exit; a problem when it does not."""
+def open_session(api, world, opts):
+    arguments = {"file": str(world), "hud": opts.hud}
+    if opts.quality is not None:
+        arguments["graphics_quality"] = opts.quality
+    api.call("session-open", arguments, timeout=opts.timeout)
+
+
+def shutdown(child):
+    """Speak on the server's stdin and close it, which closes its session and
+    ends it; a problem when it does not."""
     try:
-        debug.call("shutdown")
-    except (urllib.error.URLError, OSError, verdict.ToolError) as e:
-        return [(verdict.FAIL, f"shutdown failed: {e}")]
+        child.stdin.write(HELLO)
+        child.stdin.close()
+    except OSError:
+        pass  # Already gone, which its exit code tells.
     try:
         child.wait(timeout=SHUTDOWN_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return [(verdict.FAIL, f"did not exit within {SHUTDOWN_TIMEOUT:.0f}s of shutdown")]
+        return [(verdict.FAIL, f"did not exit within {SHUTDOWN_TIMEOUT:.0f}s of its stdin closing")]
     return []
 
 
@@ -250,14 +269,11 @@ def launch_for(world, binary, out, opts):
         world=world,
         out=out,
         graphics_api=opts.api,
-        graphics_quality=opts.quality,
         validation=opts.validation,
-        hud=opts.hud,
-        flags=opts.flags,
         log_name=f"{world.stem}.log",
         timeout=opts.timeout,
-        command=launch.RUN,
-        debug_port=opts.port,
+        command=launch.SERVE,
+        http_port=opts.port,
     )
 
 
@@ -268,13 +284,14 @@ def run_world(plan, edit, cwd, opts):
     def read_log():
         return plan.log_path.read_text(errors="replace")
 
-    debug = Debug(opts.port)
+    api = Api(opts.port)
     found = []
     started = time.monotonic()
     with launch.client(plan, cwd) as child:
         try:
-            debug.wait_ready(child, opts.timeout)
-            session(debug, edit, shots, read_log, opts.settle)
+            api.wait_ready(child, opts.timeout)
+            open_session(api, plan.world, opts)
+            session(api, edit, shots, read_log, opts.settle)
             noise = image.score(shots[0], shots[1])
             edited, restored = image.score(shots[1], shots[2]), image.score(shots[1], shots[3])
             for tag, score in (("still", noise), ("edited", edited), ("restored", restored)):
@@ -286,7 +303,7 @@ def run_world(plan, edit, cwd, opts):
             problem = edit.restore()
             if problem is not None and problem not in found:
                 found.append(problem)
-            found += shutdown(debug, child)
+            found += shutdown(child)
     outcome = launch.outcome(plan, child, started)
     verdict.say(launch.describe(outcome))
     return found + launch.problems(outcome) + log_problems(outcome.log)
@@ -311,6 +328,8 @@ def stop_on_sigterm():
 
 def run(opts):
     stop_on_sigterm()
+    if opts.flags:
+        raise verdict.Precondition("reload takes no launch flags after --: a session opens with its own options")
     checkout = repo.root(opts.repo)
     worlds = common.worlds(opts.worlds)
     out = common.out_dir(opts, checkout, NAME)

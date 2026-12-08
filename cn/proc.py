@@ -6,8 +6,8 @@ every exit path force-kills and then checks the process actually died.
 
 Lookup matches the executable name exactly rather than the command line, which
 would also match this tool whenever the repository path contains the binary's
-name. `cn mcp` is a stdio bridge an editor session leaves running for hours, so
-it is never counted as a client and never killed.
+name. A `cn serve` is left running for hours with nothing open, so it is never
+counted as a client and never killed; `gpu_lock` sees the session it has open.
 """
 
 import platform
@@ -19,9 +19,6 @@ from . import verdict
 
 WINDOWS = platform.system() == "Windows"
 
-# Subcommands that run no render loop, so an instance of one is not a client.
-NON_CLIENT_SUBCOMMANDS = frozenset({"mcp"})
-
 
 def binary_name(binary):
     """The process name a launched `binary` shows up under."""
@@ -29,9 +26,9 @@ def binary_name(binary):
 
 
 def is_client(command_line):
-    """False for a command line whose subcommand opens no window."""
-    args = command_line.split()
-    return not (len(args) >= 2 and args[1] in NON_CLIENT_SUBCOMMANDS)
+    """False for an API server, which holds the GPU only while it has a session
+    open."""
+    return command_line.split()[1:2] != ["serve"]
 
 
 def _windows_processes(name):
@@ -61,6 +58,17 @@ def running(binary):
     out = _capture(["pgrep", "-x", name])
     pids = [int(p) for p in out.split() if p.isdigit()]
     return [p for p in pids if is_client(_capture(["ps", "-p", str(p), "-o", "args="]))]
+
+
+def end(child, budget=10.0):
+    """Kill the launched `child` if it still runs. False when it survives."""
+    if child.poll() is None:
+        child.kill()
+    try:
+        child.wait(timeout=budget)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def force_kill(binary, budget=10.0):
@@ -99,8 +107,9 @@ def require_executable(binary):
     return path
 
 
-def launch(binary, args, cwd, log_path):
-    """Start one client with both streams going to `log_path`.
+def launch(binary, args, cwd, log_path, hold_stdin=False):
+    """Start one client with both streams going to `log_path`, and with a stdin
+    that stays open when `hold_stdin`, for a server that ends when its client closes it.
 
     Returns `(process, log handle)`; the caller closes the handle.
     """
@@ -112,7 +121,7 @@ def launch(binary, args, cwd, log_path):
         cwd=str(cwd),
         stdout=handle,
         stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if hold_stdin else subprocess.DEVNULL,
     )
     return process, handle
 

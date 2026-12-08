@@ -1,9 +1,10 @@
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from cn import verdict
 from cn.commands import reload
@@ -72,7 +73,7 @@ class EditTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
 
 
-class FakeDebug:
+class FakeApi:
     """Answers the session's calls, logging a rebuild per reload, and raises on
     the screenshot named in `fail_on`."""
 
@@ -90,6 +91,9 @@ class FakeDebug:
             raise verdict.ToolError("screenshot failed")
         return "{}"
 
+    def step(self, frames):
+        self.call("session-step", {"frames": frames})
+
 
 class SessionTests(unittest.TestCase):
     def run_session(self, fail_on=None):
@@ -98,23 +102,22 @@ class SessionTests(unittest.TestCase):
         path = Path(tmp.name) / "glass.hlsl"
         path.write_bytes(SOURCE)
         edit = reload.Edit(path, "return color;", "return color * 2;", Path(tmp.name) / "glass.hlsl.orig")
-        debug = FakeDebug(path, fail_on)
+        api = FakeApi(path, fail_on)
         shots = [Path(tmp.name) / f"w.{tag}.png" for tag in ("before", "still", "edited", "restored")]
-        with mock.patch.object(reload.time, "sleep"):
-            try:
-                reload.session(debug, edit, shots, lambda: debug.log, 0.0)
-            except verdict.ToolError:
-                pass
-        return path, edit, debug
+        try:
+            reload.session(api, edit, shots, lambda: api.log, 1)
+        except verdict.ToolError:
+            pass
+        return path, edit, api
 
     def test_the_edit_reloads_then_the_restore_does(self):
-        path, edit, debug = self.run_session()
-        self.assertEqual(debug.seen, [edit.edited, SOURCE])
+        path, edit, api = self.run_session()
+        self.assertEqual(api.seen, [edit.edited, SOURCE])
         self.assertEqual(path.read_bytes(), SOURCE)
 
     def test_a_failed_screenshot_restores_the_file_before_anything_reloads_again(self):
-        path, edit, debug = self.run_session(fail_on="edited")
-        self.assertEqual(debug.seen, [edit.edited])
+        path, edit, api = self.run_session(fail_on="edited")
+        self.assertEqual(api.seen, [edit.edited])
         self.assertEqual(path.read_bytes(), SOURCE)
 
 
@@ -125,10 +128,10 @@ def _reply(body):
     return urlopen
 
 
-class DebugTests(unittest.TestCase):
+class ApiTests(unittest.TestCase):
     def test_a_reply_yields_its_text(self):
-        debug = reload.Debug(1, urlopen=_reply({"result": {"content": [{"text": "pong"}]}}))
-        self.assertEqual(debug.call("ping"), "pong")
+        api = reload.Api(1, urlopen=_reply({"result": {"content": [{"text": "pong"}]}}))
+        self.assertEqual(api.call("ping"), "pong")
 
     def test_a_tool_error_and_a_protocol_error_are_tool_errors(self):
         for body in (
@@ -136,7 +139,7 @@ class DebugTests(unittest.TestCase):
             {"error": {"code": -32601, "message": "no such tool"}},
         ):
             with self.assertRaises(verdict.ToolError) as caught:
-                reload.Debug(1, urlopen=_reply(body)).call("reload-shaders")
+                reload.Api(1, urlopen=_reply(body)).call("reload-shaders")
             self.assertIn("reload-shaders", str(caught.exception))
 
 
@@ -174,6 +177,17 @@ class LogTests(unittest.TestCase):
         self.assertIn("rebuild failed", text)
         [(_, text)] = reload.log_problems(reload.REBUILT)
         self.assertIn("1 rebuilds", text)
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_the_server_hears_from_its_client_before_stdin_closes(self):
+        server = (
+            "import sys; lines = sys.stdin.read().splitlines();"
+            "sys.exit(0 if len(lines) == 1 and 'jsonrpc' in lines[0] else 1)"
+        )
+        with subprocess.Popen([sys.executable, "-c", server], stdin=subprocess.PIPE) as child:
+            self.assertEqual(reload.shutdown(child), [])
+        self.assertEqual(child.returncode, 0)
 
 
 class TreeTests(unittest.TestCase):

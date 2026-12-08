@@ -2,8 +2,8 @@
 
 A launch is one client: never stacked on another, force-killed and verified
 dead on every exit path. Most commands run a world's benchmark, which ends by
-itself under a hard timeout; `reload` runs it under `cn run` with the debug
-server on and stops it there.
+itself under a hard timeout; `reload` starts `cn serve` and opens the world
+there.
 
 Each launch runs in a working directory of its own with the repository's
 content directories linked in. The directory keeps its shader and pipeline
@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import fs, logscan, proc, report, verdict
+from . import fs, gpu_lock, logscan, proc, report, verdict
 
 # Repository directories a .jsonl file names its files under, relative to the cwd.
 LINKED = ("assets", "worlds", "examples")
@@ -31,10 +31,10 @@ SETTINGS = Path("settings")
 # is generous: the failures it guards against are hangs, not slow starts.
 TIMEOUT = 900.0
 
-# The `cn` subcommands a launch runs: the benchmark, which ends by itself, or a
-# run, which ends when its debug client stops it.
+# The `cn` subcommands a launch runs: the benchmark, which ends by itself, or the
+# API server, which ends when its client closes stdin.
 BENCH = "bench"
-RUN = "run"
+SERVE = "serve"
 
 
 @dataclass
@@ -56,8 +56,8 @@ class Launch:
     log_name: str = "run.log"
     timeout: float = TIMEOUT
     command: str = BENCH
-    # The debug server's port, on for a run a debug client drives.
-    debug_port: int = None
+    # The port a served API listens on.
+    http_port: int = None
 
     @property
     def log_path(self):
@@ -84,36 +84,34 @@ def seconds_arg(seconds):
     return f"{seconds:g}"
 
 
-def head(launch):
-    """The subcommand and what only it takes: a benchmark's stop and shots."""
-    args = [launch.command, "-f", str(launch.world)]
-    if launch.command != BENCH:
-        return args
-    args += ["--screenshots-dir", str(launch.out)]
+def graphics(launch):
+    """The graphics flags every subcommand takes."""
+    args = []
+    if launch.graphics_api is not None:
+        args += ["--graphics-api", launch.graphics_api]
+    if launch.validation is not None:
+        args.append("--graphics-validation" if launch.validation else "--no-graphics-validation")
+    return args
+
+
+def bench(launch):
+    args = [BENCH, "-f", str(launch.world), "--screenshots-dir", str(launch.out)]
     if launch.stop_at is not None:
         args += ["--stop-at", seconds_arg(launch.stop_at)]
     for seconds, name in launch.shots:
         args += ["--screenshot-at", f"{seconds_arg(seconds)}:{name}"]
-    return args
-
-
-def flags(launch):
-    """The launch flags every subcommand takes, then the passed-through ones."""
-    args = ["--hud" if launch.hud else "--no-hud"]
-    if launch.graphics_api is not None:
-        args += ["--graphics-api", launch.graphics_api]
+    args.append("--hud" if launch.hud else "--no-hud")
     if launch.graphics_quality is not None:
         args += ["--graphics-quality", launch.graphics_quality]
-    if launch.validation is not None:
-        args.append("--graphics-validation" if launch.validation else "--no-graphics-validation")
-    if launch.debug_port is not None:
-        args += ["--debug-port", str(launch.debug_port)]
-    return args + list(launch.flags)
+    return args + graphics(launch) + list(launch.flags)
 
 
 def argv(launch):
-    """The `cn` arguments `launch` runs with."""
-    return head(launch) + flags(launch)
+    """The `cn` arguments `launch` runs with. A server takes only the graphics
+    flags; the rest belongs to the session opened on it."""
+    if launch.command == SERVE:
+        return [SERVE, "--http", str(launch.http_port), *graphics(launch)]
+    return bench(launch)
 
 
 def prepare_cwd(repo, cwd):
@@ -143,23 +141,24 @@ def require_free_port(port):
 
 @contextmanager
 def client(launch, cwd):
-    """`launch` started in `cwd` as the only client, on a free debug port when
-    it serves one, force-killed and verified dead when the block ends."""
+    """`launch` started in `cwd` as the only client, on a free port when it
+    serves one, force-killed and verified dead when the block ends."""
     proc.require_executable(launch.binary)
     proc.require_free(launch.binary)
-    if launch.debug_port is not None:
-        require_free_port(launch.debug_port)
+    gpu_lock.require_free()
+    if launch.http_port is not None:
+        require_free_port(launch.http_port)
     for _, name in launch.shots:
         (Path(launch.out) / name).unlink(missing_ok=True)
     verdict.say(f"launching {launch.binary} {' '.join(argv(launch))}")
-    child, handle = proc.launch(launch.binary, argv(launch), cwd, launch.log_path)
+    child, handle = proc.launch(
+        launch.binary, argv(launch), cwd, launch.log_path, hold_stdin=launch.command == SERVE
+    )
     try:
         yield child
     finally:
         handle.close()
-        if child.poll() is None:
-            child.kill()
-        if not proc.force_kill(launch.binary):
+        if not proc.end(child) or not proc.force_kill(launch.binary):
             raise verdict.ToolError("client survived SIGKILL", code=verdict.WEDGED)
 
 

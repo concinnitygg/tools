@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,36 +37,28 @@ class ArgvTests(unittest.TestCase):
                 "--screenshot-at", "4:a.png",
                 "--screenshot-at", "6.25:b.png",
                 "--no-hud",
-                "--graphics-api", "vulkan",
                 "--graphics-quality", "ultra",
+                "--graphics-api", "vulkan",
                 "--no-graphics-validation",
                 "--hide-pass", "ssao",
             ],
         )
 
-    def test_a_run_takes_the_shared_flags_and_the_debug_port_but_no_benchmark_options(self):
+    def test_a_server_takes_its_port_and_the_graphics_flags_alone(self):
         args = launch.argv(
             _launch(
                 "/o",
-                command=launch.RUN,
-                debug_port=8777,
+                command=launch.SERVE,
+                http_port=8777,
                 stop_at=4.5,
                 shots=[(4.0, "a.png")],
                 graphics_api="directx",
                 validation=True,
-                flags=["--rt-reflections"],
             )
         )
         self.assertEqual(
             args,
-            [
-                "run", "-f", "/w/showcase.jsonl",
-                "--no-hud",
-                "--graphics-api", "directx",
-                "--graphics-validation",
-                "--debug-port", "8777",
-                "--rt-reflections",
-            ],
+            ["serve", "--http", "8777", "--graphics-api", "directx", "--graphics-validation"],
         )
 
     def test_the_hud_shows_only_when_asked(self):
@@ -154,9 +148,17 @@ class LogscanTests(unittest.TestCase):
 
 
 class ProcTests(unittest.TestCase):
-    def test_the_mcp_bridge_is_not_a_client(self):
-        self.assertFalse(proc.is_client("/bin/concinnity mcp --debug-port 8777"))
+    def test_an_api_server_is_not_a_client(self):
+        self.assertFalse(proc.is_client("/bin/concinnity serve"))
+        self.assertFalse(proc.is_client("/bin/concinnity serve --http 8777"))
         self.assertTrue(proc.is_client("/bin/concinnity bench -f w.jsonl"))
+
+
+    def test_a_launched_child_is_ended_whether_or_not_it_still_runs(self):
+        for code in ("pass", "import time; time.sleep(60)"):
+            with subprocess.Popen([sys.executable, "-c", code]) as child:
+                self.assertTrue(proc.end(child))
+            self.assertIsNotNone(child.returncode)
 
 
 class CommonTests(unittest.TestCase):

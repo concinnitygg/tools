@@ -24,7 +24,8 @@ Scripts for building and testing the engine.
 
 Commands that run files build `target/debug/concinnity` first unless `--bin`
 names a binary, and take `--api`, `--quality` and `--hud` (the stats HUD is
-hidden otherwise). Any other `cn` launch flag follows a `--`:
+hidden otherwise). Except with `reload`, any other `cn` launch flag follows a
+`--`:
 
 ```
 python3 cn.py capture showcase.jsonl
